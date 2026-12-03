@@ -1,6 +1,6 @@
-# Voice PE to S2S bridge
+# Home Assistant Voice PE Realtime Speech MCP Bridge
 
-Use a stock Home Assistant Voice Preview Edition with your own OpenAI Realtime-compatible speech server. The bridge streams spoken replies to the puck and sends the model's device-control requests to Home Assistant over MCP. No custom firmware, custom Home Assistant component, or cloud account is needed when your speech server runs locally. Tested with Linux Docker on an ARM64 DGX.
+Connect a stock Home Assistant Voice Preview Edition to your own speech-to-speech pipeline. The bridge streams microphone audio and spoken replies over the OpenAI Realtime protocol. When the model needs to check or control a device, the bridge calls Home Assistant's Model Context Protocol (MCP) server and returns the result to the model. No custom firmware, custom Home Assistant component, or cloud account is needed when your speech server runs locally. Tested with Linux Docker on an ARM64 DGX.
 
 ## Configure
 
@@ -9,8 +9,8 @@ Use a stock Home Assistant Voice Preview Edition with your own OpenAI Realtime-c
 3. Keep your existing `.env` if the bridge is already configured. For a fresh setup only, create it and edit the values:
 
    ```sh
-   git clone https://github.com/nour-fayad/voice-pe-s2s-bridge.git
-   cd voice-pe-s2s-bridge
+   git clone https://github.com/nour-fayad/voice-pe-realtime-speech-mcp-bridge.git
+   cd voice-pe-realtime-speech-mcp-bridge
    install -m 600 .env.example .env
    ```
 
