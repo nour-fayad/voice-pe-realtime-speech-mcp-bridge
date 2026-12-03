@@ -11,6 +11,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from yarl import URL
 
+from config import DEFAULT_MAX_REPLY_SECONDS
 
 END_TOOL = "end_conversation"
 FAREWELL = "Give a brief, natural acknowledgment in the user's language. One short sentence. Do not ask a follow-up question."
@@ -57,7 +58,7 @@ async def home_tools(config):
 
 
 def session_update(config, tools):
-    audio_in = {"turn_detection": {"type": "server_vad", "interrupt_response": False}}
+    audio_in = {"turn_detection": {"type": "server_vad", "interrupt_response": config.barge_in}}
     audio_out = {}
     if config.rate == 24000:
         audio_in["format"] = audio_out["format"] = {"type": "audio/pcm", "rate": 24000}
@@ -122,7 +123,8 @@ async def execute_call(event, tools, call_tool):
         return json.dumps({"isError": True, "message": "Tool request failed or its outcome is unknown. Do not retry automatically."})
 
 
-async def receive_reply(socket, tools, call_tool, on_event, rate, *, signoff_enabled=False, on_audio=None):
+async def receive_reply(socket, tools, call_tool, on_event, rate, *, signoff_enabled=False, on_audio=None,
+                        max_reply_seconds=DEFAULT_MAX_REPLY_SECONDS):
     audio = bytearray()
     response_bytes = 0
     remainder = b""
@@ -137,8 +139,8 @@ async def receive_reply(socket, tools, call_tool, on_event, rate, *, signoff_ena
         if kind == "response.output_audio.delta":
             chunk = base64.b64decode(event["delta"], validate=True)
             response_bytes += len(chunk)
-            if response_bytes > rate * 2 * 90:
-                raise TurnError("Spoken response exceeds 90 seconds")
+            if response_bytes > rate * 2 * max_reply_seconds:
+                raise TurnError(f"Spoken response exceeds {max_reply_seconds} seconds")
             if on_audio is None:
                 audio.extend(chunk)
             elif not pending and not tool_announced:

@@ -12,17 +12,19 @@ from pathlib import Path
 import aiohttp
 import soundfile
 from aiohttp import web
-from aioesphomeapi import APIClient, VoiceAssistantEventType
+from aioesphomeapi import APIClient, MediaPlayerInfo, VoiceAssistantEventType
 from dotenv import load_dotenv
 
-from config import Config, endpoint
+from config import DEFAULT_MAX_REPLY_SECONDS, Config, endpoint
+from duplex import DuplexConversation
 from realtime import TurnError, home_tools, receive_reply, send_microphone, speech_session
 
 
 class LiveFlac:
-    def __init__(self, rate, url):
+    def __init__(self, rate, url, max_reply_seconds):
         self.rate = rate
         self.url = url
+        self.max_reply_seconds = max_reply_seconds
         self.state = None
         self.buffer = io.BytesIO()
         self.encoder = soundfile.SoundFile(self.buffer, mode="w", samplerate=48000, channels=1, format="FLAC", subtype="PCM_16")
@@ -32,12 +34,13 @@ class LiveFlac:
         self.done = False
         self.aborted = False
         self.announced = False
+        self.on_first_get = None
         self.changed = asyncio.Event()
 
     def append(self, pcm):
+        if self.input_bytes + len(pcm) > self.rate * 2 * self.max_reply_seconds:
+            raise TurnError(f"Spoken turn exceeds {self.max_reply_seconds} seconds")
         self.input_bytes += len(pcm)
-        if self.input_bytes > self.rate * 2 * 90:
-            raise TurnError("Spoken turn exceeds 90 seconds")
         samples, self.state = audioop.ratecv(pcm, 2, 1, self.rate, 48000, self.state)
         if not self.header:
             self.encoder.buffer_write(samples[:2], dtype="int16")
@@ -75,16 +78,16 @@ class Playback:
         self.base_url = base_url.rstrip("/")
         self.files = {}
 
-    def _reserve(self):
+    def _reserve(self, ttl=120):
         key = secrets.token_urlsafe(24)
         if len(self.files) >= 4:
             del self.files[next(iter(self.files))]
-        asyncio.get_running_loop().call_later(120, self.files.pop, key, None)
+        asyncio.get_running_loop().call_later(ttl, self.files.pop, key, None)
         return key, f"{self.base_url}/reply/{key}.flac"
 
-    def open_stream(self, rate):
-        key, url = self._reserve()
-        stream = LiveFlac(rate, url)
+    def open_stream(self, rate, max_reply_seconds=DEFAULT_MAX_REPLY_SECONDS):
+        key, url = self._reserve(ttl=max_reply_seconds + 120)
+        stream = LiveFlac(rate, url, max_reply_seconds)
         self.files[key] = stream
         return stream
 
@@ -109,6 +112,9 @@ class Playback:
         if isinstance(data, LiveFlac):
             if data.aborted:
                 raise web.HTTPGone()
+            if request.method == "GET" and data.on_first_get is not None:
+                callback, data.on_first_get = data.on_first_get, None
+                callback()
             if not data.done:
                 logging.info("Playback %s from %s: serving live FLAC", request.method, request.remote)
                 response = web.StreamResponse(headers={"Content-Type": "audio/flac", "Cache-Control": "no-store"})
@@ -147,6 +153,12 @@ class Satellite:
         self.next_start = None
         self.turn_open = False
         self.live = None
+        self.player = None
+        self.duplex = None
+
+    def media_state(self, state):
+        if self.duplex:
+            self.duplex.media_state(state)
 
     def emit(self, name, data=None):
         self.device.send_voice_assistant_event(VoiceAssistantEventType[f"VOICE_ASSISTANT_{name}"], data)
@@ -163,7 +175,8 @@ class Satellite:
         self.caption = ""
         self.partial_text.clear()
         self.turn_number = self.turn_number + 1 if continuing else 1
-        self.live = self.playback.open_stream(self.config.rate) if self.config.stream_playback else None
+        self.live = (self.playback.open_stream(self.config.rate, self.config.max_reply_seconds)
+                 if self.config.stream_playback and not self.config.barge_in else None)
         self.emit("RUN_START", {"url": self.live.url} if self.live else None)
         self.emit("STT_START")
         if continuing:
@@ -176,6 +189,10 @@ class Satellite:
 
     async def audio(self, data, data2=None):
         if self.listening and data:
+            if self.duplex and self.duplex.echo:
+                data = self.duplex.echo.capture(data)
+                if not data:
+                    return
             try:
                 self.chunks.put_nowait(data)
             except asyncio.QueueFull:
@@ -183,7 +200,7 @@ class Satellite:
                 await self.cancel()
 
     async def stop(self, abort):
-        if abort:
+        if abort or self.config.barge_in:
             await self.cancel()
         elif self.listening:
             self.listening = False
@@ -199,6 +216,7 @@ class Satellite:
         if self.live is not None:
             self.live.abort()
             self.live = None
+        if self.turn_open:
             self.end_turn()
         self.listening = False
 
@@ -256,8 +274,12 @@ class Satellite:
     async def conversation(self):
         try:
             async with speech_session(self.http, self.config, self.tools) as socket:
+                if self.config.barge_in:
+                    self.duplex = DuplexConversation(self, self.player)
+                    await self.duplex.run(socket)
+                    return
                 for turn_index in range(self.config.max_turns):
-                    async with asyncio.timeout(100):
+                    async with asyncio.timeout(self.config.turn_timeout_seconds):
                         deadline = asyncio.timeout(self.config.followup_seconds if turn_index else None)
 
                         def on_event(event):
@@ -270,6 +292,7 @@ class Satellite:
                                 pump = tasks.create_task(send_microphone(socket, self.chunks, self.config.rate))
                                 reply = await receive_reply(socket, self.tools, self.call_tool, on_event, self.config.rate,
                                                             signoff_enabled=self.config.signoff_enabled,
+                                                            max_reply_seconds=self.config.max_reply_seconds,
                                                             on_audio=self.stream_audio if self.live else None)
                                 pump.cancel()
                         except TimeoutError:
@@ -308,6 +331,7 @@ class Satellite:
             with suppress(Exception):
                 self.emit("ERROR", {"code": "bridge-error", "message": "Voice request failed"})
         finally:
+            self.duplex = None
             self.partial_text.clear()
             self.next_start = None
             self.conversation_id = ""
@@ -345,6 +369,16 @@ async def connect_device(host, key, http, config, playback, tools, call_tool):
     unsubscribe = None
     try:
         await device.connect(on_stop=on_disconnect, login=True)
+        if config.barge_in:
+            entities, _ = await device.list_entities_services()
+            players = [entity for entity in entities if isinstance(entity, MediaPlayerInfo)]
+            satellite.player = next((player for player in players if player.name == "Media Player"),
+                                    players[0] if len(players) == 1 else None)
+            if satellite.player is None:
+                raise TurnError("Barge-in requires the Voice PE's announcement media player")
+            device.subscribe_states(satellite.media_state)
+            if config.echo_suppression:
+                logging.info("Barge-in playback-reference echo suppression enabled (WebRTC AEC3)")
         unsubscribe = device.subscribe_voice_assistant(handle_start=satellite.start, handle_stop=satellite.stop,
                                                        handle_audio=satellite.audio)
         logging.info("Subscribed to Voice PE; waiting for the wake word or button")

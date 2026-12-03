@@ -1,6 +1,8 @@
 aioesphomeapi>=44,<50
 aiohttp>=3.12,<4
 soundfile>=0.13,<1
+numpy>=1.26,<3
+pywebrtc-audio>=0.2,<0.3
 httpx>=0.28,<1
 mcp>=1.25,<2
 python-dotenv>=1,<2

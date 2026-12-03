@@ -9,16 +9,227 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
+import numpy as np
 import soundfile
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from aioesphomeapi import APIClient
+from aioesphomeapi import APIClient, MediaPlayerCommand, MediaPlayerEntityState, MediaPlayerInfo, MediaPlayerState
 
 from bridge import Config, Playback, Satellite
+from duplex import DuplexConversation
+from echo import PlaybackEchoFilter
 from realtime import execute_call, home_tools, receive_reply, send_microphone, session_update
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configurable_spoken_reply_limit(self):
+        base = {"HA_MCP_URL": "http://unused"}
+        self.assertEqual(Config.load(base).max_reply_seconds, 180)
+        for bad in ("", "0", "-1", "2.5", "three", "601"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "VOICE_MAX_REPLY_SECONDS"):
+                Config.load({**base, "VOICE_MAX_REPLY_SECONDS": bad})
+        for rate, seconds in ((16000, 180), (24000, 3)):
+            cfg = Config.load({**base, "VOICE_MAX_REPLY_SECONDS": str(seconds)})
+            pcm = bytes(rate * 2)
+            delta = {"type": "response.output_audio.delta", "delta": base64.b64encode(pcm).decode()}
+            extra = {"type": delta["type"], "delta": "AAA="}
+            done = {"type": "response.done", "response": {"status": "completed"}}
+            stream = Playback("http://unused").open_stream(rate, cfg.max_reply_seconds)
+            try:
+                socket = AsyncMock()
+                socket.receive_json.side_effect = [delta] * seconds + [done]
+                reply = await receive_reply(socket, {}, None, Mock(), rate, max_reply_seconds=cfg.max_reply_seconds,
+                                            on_audio=stream.append)
+                self.assertFalse(reply.end_conversation)
+                self.assertEqual(stream.input_bytes, rate * 2 * seconds)
+                with self.assertRaisesRegex(RuntimeError, f"exceeds {seconds} seconds"):
+                    stream.append(b"\x00\x00")
+                socket.receive_json.side_effect = [delta] * seconds + [extra, done]
+                with self.assertRaisesRegex(RuntimeError, f"exceeds {seconds} seconds"):
+                    await receive_reply(socket, {}, None, Mock(), rate, max_reply_seconds=cfg.max_reply_seconds)
+            finally:
+                stream.finish()
+
+    def test_echo_startup_at_remote_speaker_delays(self):
+        rate = 16000
+        rng = np.random.default_rng(99)
+        count = 3 * rate
+        speaker = (np.convolve(rng.normal(size=count), np.ones(5) / 5, "same") * 6000).astype("<i2")
+        user = np.convolve(rng.normal(size=count), np.ones(5) / 5, "same") * 3800
+        user[:rate] = 0
+        for delay in (1120, 4000, 7200, 9600):
+            with self.subTest(delay_ms=delay // 16):
+                leak = 0.55 * np.pad(speaker, (delay, 0))[:count] + 0.14 * np.pad(speaker, (delay + 60, 0))[:count]
+                mic = (leak + user).astype("<i2")
+                echo = PlaybackEchoFilter(rate)
+                echo.render(speaker.tobytes())
+                echo.started()
+                clean = np.frombuffer(b"".join(echo.capture(mic[pos:pos + 320].tobytes()) for pos in range(0, count, 320)), dtype="<i2").astype(float)
+                early = slice(delay + 160, delay + 3360)
+                self.assertLess(np.mean(clean[early] ** 2), np.mean(leak[early] ** 2) * 0.025)
+                overlap = slice(rate, rate + 4800)
+                self.assertGreater(np.dot(user[overlap], clean[overlap]) / np.dot(user[overlap], user[overlap]), 0.5)
+                self.assertGreater(np.corrcoef(user[overlap], clean[overlap])[0, 1], 0.65)
+
+    async def test_echo_reference_starts_once_on_get_without_player_notification(self):
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                playback = Playback("")
+                app = web.Application()
+                app.router.add_get("/reply/{key}.flac", playback.fetch)
+                cfg = Config.load({"HA_MCP_URL": "http://unused", "VOICE_BARGE_IN": "true", "VOICE_ECHO_SUPPRESSION": "true",
+                                   "VOICE_STREAM_PLAYBACK": str(streaming)})
+                sat = Satellite(Mock(), None, cfg, playback, {}, None)
+                duplex = DuplexConversation(sat, MediaPlayerInfo(key=42))
+                sat.duplex = duplex
+                async with TestServer(app) as server, aiohttp.ClientSession() as http, asyncio.timeout(3):
+                    playback.base_url = str(server.make_url("")).rstrip("/")
+                    duplex.begin_reply(AsyncMock())
+                    stream = duplex.output.stream
+                    try:
+                        duplex.output.audio(bytes(16000))
+                        if not streaming:
+                            stream.finish()
+                            duplex.announce()
+                        async with http.head(stream.url) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertFalse(duplex.echo.playing)
+                        with patch.object(duplex.echo, "started", wraps=duplex.echo.started) as started:
+                            async with http.get(stream.url) as response:
+                                self.assertEqual(response.status, 200)
+                                self.assertTrue(duplex.echo.playing)
+                                self.assertIsNone(duplex.played_from)
+                                sat.media_state(MediaPlayerEntityState(key=42, state=MediaPlayerState.ANNOUNCING))
+                                started.assert_called_once()
+                                duplex.flush()
+                    finally:
+                        duplex.flush()
+                        await duplex.drop_reply()
+
+    def test_echo_filter_reduces_delayed_playback_without_muting_double_talk(self):
+        rate = 16000
+        rng = np.random.default_rng(42)
+        clock = np.arange(8 * rate) / rate
+        speaker = np.convolve(rng.normal(size=len(clock)), np.ones(6) / 6, "same") * 6500 * (0.65 + 0.35 * np.sin(5 * np.pi * clock))
+        user = np.convolve(rng.normal(size=len(clock)), np.ones(9) / 9, "same") * 7500
+        user[:5 * rate] = 0
+        leak = 0.6 * np.pad(speaker, (960, 0))[:len(clock)] + 0.16 * np.pad(speaker, (1050, 0))[:len(clock)]
+        mic = (leak + user).astype("<i2").tobytes()
+        echo = PlaybackEchoFilter(rate)
+        echo.render(speaker.astype("<i2").tobytes())
+        self.assertEqual(echo.capture(mic[:38]), mic[:38])
+        echo.started()
+        result = b"".join(echo.capture(mic[start:start + 512]) for start in range(0, len(mic), 512))
+        self.assertEqual(len(result), len(mic))
+        self.assertFalse(echo.failed)
+        clean = np.frombuffer(result, dtype="<i2").astype(float)
+        alone = slice(3 * rate, 5 * rate)
+        self.assertLess(np.mean(clean[alone] ** 2), 0.16 * np.mean(leak[alone] ** 2))
+        both = clean[6 * rate:6 * rate + 8000]
+        candidates = user[6 * rate - 1600:6 * rate + 8000]
+        offset = int(np.argmax(np.correlate(candidates, both, "valid")))
+        aligned = candidates[offset:offset + len(both)]
+        self.assertGreater(np.corrcoef(aligned, both)[0, 1], 0.55)
+        self.assertGreater(np.dot(both, aligned) / np.dot(aligned, aligned), 0.2)
+
+    def test_echo_reference_resampling_and_buffer_reset(self):
+        echo = PlaybackEchoFilter(24000)
+        echo.render(bytes(24000))
+        self.assertEqual(sum(map(len, echo.reference)), 16000)
+        echo.started()
+        self.assertEqual(len(echo.capture(bytes(510))), 320)
+        echo.stopped()
+        self.assertFalse(echo.reference)
+        self.assertIsNone(echo.resampler)
+        self.assertEqual(len(echo.capture(bytes(16000))), 16190)
+        self.assertEqual(echo.capture(b"\x02\x00"), b"\x02\x00")
+        self.assertFalse(Config.load({"HA_MCP_URL": "http://unused"}).echo_suppression)
+        with self.assertRaisesRegex(ValueError, "VOICE_ECHO_SUPPRESSION"):
+            Config.load({"HA_MCP_URL": "http://unused", "VOICE_ECHO_SUPPRESSION": "maybe"})
+
+    def test_barge_in_requires_explicit_opt_in(self):
+        for value in (None, "false", "TRUE"):
+            env = {"HA_MCP_URL": "http://unused"}
+            if value is not None:
+                env["VOICE_BARGE_IN"] = value
+            config = Config.load(env)
+            self.assertEqual(config.barge_in, value == "TRUE")
+            self.assertEqual(session_update(config, {})["session"]["audio"]["input"]["turn_detection"]["interrupt_response"], config.barge_in)
+        with self.assertRaisesRegex(ValueError, "VOICE_BARGE_IN"):
+            Config.load({"HA_MCP_URL": "http://unused", "VOICE_BARGE_IN": "maybe"})
+
+    async def test_barge_in_flushes_and_answers_replacement_turn(self):
+        for order in ("cancel-first", "speech-first", "already-generated"):
+            with self.subTest(order=order):
+                socket, device, executor = AsyncMock(), Mock(spec=APIClient), AsyncMock()
+                inbound, outbound, commands = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+                socket.receive_json = inbound.get
+                socket.send_json = outbound.put
+                device.media_player_command.side_effect = lambda key, **fields: commands.put_nowait((key, fields))
+                config = Config.load({"HA_MCP_URL": "http://unused", "VOICE_BARGE_IN": "true",
+                                      "VOICE_STREAM_PLAYBACK": str(order != "already-generated")})
+                sat = Satellite(device, None, config, Playback("http://unused"), {}, executor)
+                sat.player = MediaPlayerInfo(key=51)
+                pcm = base64.b64encode(bytes(16000)).decode()
+
+                @asynccontextmanager
+                async def session(*args):
+                    yield socket
+
+                def send(kind, **fields):
+                    inbound.put_nowait({"type": kind, **fields})
+
+                def answer(response_id):
+                    send("response.created", response={"id": response_id})
+                    send("response.output_audio.delta", response_id=response_id, item_id="item-" + response_id, delta=pcm)
+
+                def played(state):
+                    sat.media_state(MediaPlayerEntityState(key=51, state=state))
+
+                cancel = {"id": "first", "status": "cancelled", "status_details": {"reason": "turn_detected"}}
+                with patch("bridge.speech_session", session), self.assertNoLogs(level="WARNING"):
+                    async with asyncio.timeout(4):
+                        await sat.start("", 0, None, "wake")
+                        try:
+                            send("input_audio_buffer.speech_started", item_id="user-1")
+                            send("input_audio_buffer.speech_stopped")
+                            answer("first")
+                            if order == "already-generated":
+                                send("response.done", response={"id": "first", "status": "completed"})
+                            key, first = await commands.get()
+                            self.assertEqual(key, 51)
+                            self.assertTrue(first["announcement"])
+                            stream = sat.duplex.output.stream
+                            self.assertEqual(stream.done, order == "already-generated")
+                            played(MediaPlayerState.ANNOUNCING)
+                            await sat.audio(b"\x02\x00")
+                            self.assertEqual(await outbound.get(), {"type": "input_audio_buffer.append", "audio": "AgA="})
+                            if order == "cancel-first":
+                                send("response.done", response=cancel)
+                            send("input_audio_buffer.speech_started", item_id="user-2")
+                            self.assertEqual(await commands.get(), (51, {"device_id": 0, "announcement": True,
+                                                                        "command": MediaPlayerCommand.STOP}))
+                            self.assertTrue(stream.aborted)
+                            if order == "speech-first":
+                                send("response.done", response=cancel)
+                            cut = await outbound.get()
+                            self.assertEqual((cut["type"], cut["item_id"]), ("conversation.item.truncate", "item-first"))
+                            self.assertTrue(0 <= cut["audio_end_ms"] <= 500)
+                            send("response.output_audio.delta", response_id="first", delta=pcm)
+                            send("response.function_call_arguments.done", response_id="first", call_id="stale", name="LampOn", arguments="{}")
+                            answer("replacement")
+                            send("response.done", response={"id": "replacement", "status": "completed"})
+                            _, replacement = await commands.get()
+                            self.assertNotEqual(first["media_url"], replacement["media_url"])
+                            played(MediaPlayerState.ANNOUNCING)
+                            played(MediaPlayerState.IDLE)
+                            await sat.task
+                            self.assertFalse(sat.listening)
+                            self.assertTrue(commands.empty())
+                            executor.assert_not_awaited()
+                        finally:
+                            await sat.cancel()
+
     async def test_failed_turn_transcript_logging(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):

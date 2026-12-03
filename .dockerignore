@@ -3,5 +3,7 @@
 !requirements.txt
 !bridge.py
 !config.py
+!duplex.py
+!echo.py
 !realtime.py
 !test_bridge.py

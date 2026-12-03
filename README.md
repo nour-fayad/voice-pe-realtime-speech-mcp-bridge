@@ -50,6 +50,8 @@ Home Assistant is on the tool-call path, not the audio path. The puck must be ab
    - `S2S_REALTIME_URL`: full `ws://` or `wss://` endpoint. The default assumes an inference server listening on the Docker host. `S2S_API_KEY` adds a separate Bearer header. `S2S_MODEL` optionally sets the `model` query parameter.
    - `S2S_PCM_RATE`: `16000` uses your local server's implicit native PCM format. Use `24000` for servers implementing the OpenAI GA 24 kHz PCM format. This setting controls the Realtime connection; the bridge encodes device announcements as 48 kHz, 16-bit mono FLAC. The server must support `session.update`, server VAD, function calling and GA `response.output_audio.delta` events. An OpenAI-compatible *text* or STT endpoint alone is not sufficient.
    - `VOICE_PE_HOST`, `VOICE_PE_NOISE_PSK`: stock device, TCP port 6053, and its base64 API encryption key.
+   - `VOICE_MAX_REPLY_SECONDS`: maximum duration of one spoken reply. The default is **3 minutes** (`180`); use `300` for five minutes. Accepts whole seconds from `1` to `600` and applies with or without streaming or barge-in. Exceeding the limit fails the turn rather than silently truncating it. It does not change the model's token limit or how long the mic waits for a follow-up.
+   - `VOICE_BARGE_IN` and `VOICE_ECHO_SUPPRESSION`: both default to `false`. See [Barge-in](#barge-in) to enable spoken interruptions and reduce speaker echo.
    - `PLAYBACK_BIND`, `PLAYBACK_PORT`, `PLAYBACK_BASE_URL`: set the bind address and advertised base URL to the DGX LAN IP and an unused port (default 8782), not loopback. The puck must be able to fetch that URL. Allow the puck through the LAN firewall; do not publish the playback listener to the internet. The S2S server can stay on loopback.
    - `VOICE_STREAM_PLAYBACK`: defaults to `true`. The bridge encodes incoming Realtime audio deltas into a single 48 kHz mono FLAC stream and tells the puck to fetch it when audio frames are available. The HTTP body stays open until the final turn decision. Set `false` and restart to serve complete FLAC files instead (useful if your proxy buffers chunked responses or playback stutters).
    - `HA_TOOL_ALLOWLIST`: optional comma-separated exact tool names from `--check`; empty means **all** tools advertised by `HA_MCP_URL`. Use this in addition to HA entity exposure. Avoid exposing locks, alarms, or other sensitive actions to an unauthenticated room microphone.
@@ -113,7 +115,30 @@ The first question counts as turn one. When the reply finishes playing, the puck
 
 In multi-turn mode the agent can call `end_conversation()` whenever it judges the conversation is finished. The bridge plays one short closing reply and returns the puck to its wake word instead of opening another listening turn. There are no stop phrases: "Thank you" may be a farewell in context, while "Thanks, what time is it?" still asks for an answer. The tool runs on the bridge, not in Home Assistant, and does not belong in `HA_TOOL_ALLOWLIST`. Set `VOICE_END_CONVERSATION=false` and restart to hide the tool. Silence, cancellation and the turn limit still end sessions normally.
 
-Each turn has one short-lived FLAC URL. Streaming changes when the reply can start, not when the microphone should reopen: wait for the puck to finish playing. Audio already played cannot be retracted, and gaps in TTS generation can still cause pauses. Native Assist timer forwarding is not supported. `Ctrl+C` stops the bridge. Re-enable the puck's ESPHome entry to restore its normal HA pipeline.
+Each turn has one short-lived FLAC URL. With barge-in off, wait for the puck to finish playing before you speak again. Gaps in TTS generation can cause pauses. Native Assist timer forwarding is not supported. `Ctrl+C` stops a directly launched bridge. Re-enable the puck's ESPHome entry to restore its normal HA pipeline.
+
+## Barge-in
+
+Barge-in lets you speak over a reply without repeating the wake word. For example, while the puck is telling a story, say "Actually, what time is it?" The bridge stops the story, flushes audio the speaker has not played, and handles the new question in the same conversation. This works even if the model has finished generating but the puck is still playing the reply.
+
+> [!WARNING]
+> **Barge-in is experimental and can be flaky on the stock Voice PE.** With the mic open during playback, the puck's built-in microphones can pick up its own speaker. The bridge can mistake that echo for your voice and interrupt itself even in a quiet room. Lower the puck's volume and try echo suppression. If it still cuts itself off, set `VOICE_BARGE_IN=false`: multi-turn follow-ups still work after playback, but you cannot interrupt mid-reply.
+
+To try it, add these settings to `.env`, then restart the bridge (Docker: `docker compose up -d --build --force-recreate bridge`). No firmware change is needed. The reply length can also be set independently of barge-in.
+
+```dotenv
+VOICE_BARGE_IN=true
+VOICE_ECHO_SUPPRESSION=true
+VOICE_MAX_REPLY_SECONDS=180
+```
+
+The Realtime server must support `server_vad` with `interrupt_response`, response IDs, and `conversation.item.truncate`. On interruption, the server cancels active generation and the bridge reports how much audio it estimates you heard. Stopping playback does **not** undo Home Assistant actions that already ran. Interrupted replies do not count toward `VOICE_MAX_TURNS`. The ten-minute limit on the whole duplex session is separate from `VOICE_MAX_REPLY_SECONDS`.
+
+**Echo suppression** compares mic audio with recent speaker audio to subtract the part that matches the reply, using WebRTC AEC3 when there is no strong match. It works with streamed and buffered playback at either Realtime PCM rate. It has no effect when barge-in is disabled. To turn off only the filter, set `VOICE_ECHO_SUPPRESSION=false` and restart the bridge.
+
+For a room test, use the same speaker volume and location: request a long reply and stay silent, then repeat and speak over it. Success means **no interruption in the first trial and a prompt interruption in the second**. The puck reports playback state, not exact speaker sample timestamps; large Wi-Fi stalls, clipping or loud reflections can still defeat cancellation. Lower speaker volume if echoes persist. The filter does not identify speakers or cancel unrelated TV audio.
+
+If a silent-room trial still interrupts, the `Barge-in: flushed reply` line reports `echo_start` (what started the reference), `player_announced`, and `matched_frames` (matching / processed 10 ms frames). These are diagnostics, not speech or a per-frame recording; transcript logging is not required.
 
 Run offline transport and simulated-device tests with `.venv/bin/python -m unittest -v`.
 

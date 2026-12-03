@@ -3,6 +3,9 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 
+DEFAULT_MAX_REPLY_SECONDS = 180
+
+
 def endpoint(env, key, schemes, default=None):
     value = env.get(key, default) or ""
     parsed = urlsplit(value)
@@ -25,6 +28,13 @@ class Config:
     end_conversation: bool = True
     stream_playback: bool = True
     log_transcripts: bool = False
+    barge_in: bool = False
+    echo_suppression: bool = False
+    max_reply_seconds: int = DEFAULT_MAX_REPLY_SECONDS
+
+    @property
+    def turn_timeout_seconds(self):
+        return max(100, self.max_reply_seconds + 30)
 
     @property
     def signoff_enabled(self):
@@ -49,10 +59,23 @@ class Config:
         transcripts = env.get("VOICE_LOG_TRANSCRIPTS", "false").strip().lower()
         if transcripts not in ("true", "false"):
             raise ValueError("VOICE_LOG_TRANSCRIPTS must be true or false")
+        barge = env.get("VOICE_BARGE_IN", "false").strip().lower()
+        if barge not in ("true", "false"):
+            raise ValueError("VOICE_BARGE_IN must be true or false")
+        echo = env.get("VOICE_ECHO_SUPPRESSION", "false").strip().lower()
+        if echo not in ("true", "false"):
+            raise ValueError("VOICE_ECHO_SUPPRESSION must be true or false")
+        try:
+            max_reply = int(env.get("VOICE_MAX_REPLY_SECONDS", str(DEFAULT_MAX_REPLY_SECONDS)))
+        except ValueError:
+            raise ValueError("VOICE_MAX_REPLY_SECONDS must be a whole number from 1 to 600") from None
+        if not 1 <= max_reply <= 600:
+            raise ValueError("VOICE_MAX_REPLY_SECONDS must be a whole number from 1 to 600")
         return cls(
             endpoint(env, "HA_MCP_URL", ("http", "https")),
             endpoint(env, "S2S_REALTIME_URL", ("ws", "wss"), "ws://127.0.0.1:8765/v1/realtime"),
             env.get("HA_TOKEN", ""), env.get("S2S_API_KEY", ""), env.get("S2S_MODEL", ""), rate,
             frozenset(name.strip() for name in env.get("HA_TOOL_ALLOWLIST", "").split(",") if name.strip()),
-            max_turns, followup_seconds, signoff == "true", stream == "true", transcripts == "true",
+            max_turns, followup_seconds, signoff == "true", stream == "true", transcripts == "true", barge == "true", echo == "true",
+            max_reply_seconds=max_reply,
         )
