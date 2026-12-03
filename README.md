@@ -2,6 +2,38 @@
 
 Connect a stock Home Assistant Voice Preview Edition to your own speech-to-speech pipeline. The bridge streams microphone audio and spoken replies over the OpenAI Realtime protocol. When the model needs to check or control a device, the bridge calls Home Assistant's Model Context Protocol (MCP) server and returns the result to the model. No custom firmware, custom Home Assistant component, or cloud account is needed when your speech server runs locally. Tested with Linux Docker on an ARM64 DGX.
 
+## How it works
+
+The puck handles the wake word, microphone, and speaker. The speech pipeline transcribes, reasons, and synthesizes the reply. The bridge connects them and calls Home Assistant on the model's behalf when a request needs device data or an action.
+
+```mermaid
+sequenceDiagram
+   participant Puck as Voice PE
+   participant Bridge as Voice bridge
+   participant Speech as Realtime speech pipeline
+   participant HA as Home Assistant MCP server
+
+   Bridge->>HA: Discover available tools (MCP over HTTP)
+   Bridge->>Puck: Subscribe to voice events (encrypted ESPHome API)
+   Note over Puck: Wake word, then "Is the kitchen lamp on?"
+   Puck->>Bridge: Stream microphone audio
+   Bridge->>Speech: Open Realtime WebSocket, advertise tools, forward audio
+
+   opt The model needs Home Assistant
+      Speech->>Bridge: Request a tool call to check the lamp
+      Bridge->>HA: Call the tool
+      HA-->>Bridge: Lamp state
+      Bridge-->>Speech: Return the tool result
+   end
+
+   Speech-->>Bridge: Stream synthesized reply audio (PCM)
+   Bridge->>Puck: Start playback from this turn's URL
+   Puck->>Bridge: Fetch the reply (HTTP GET)
+   Bridge-->>Puck: Stream FLAC as more audio arrives
+```
+
+Home Assistant is on the tool-call path, not the audio path. The puck must be able to reach the bridge's playback URL, but it never needs direct access to the speech server.
+
 ## Configure
 
 1. In Home Assistant enable the [MCP server](https://www.home-assistant.io/integrations/mcp_server/). Copy the **Device control** URL (`/api/mcp/assist` on current HA). On older versions offering only `/api/mcp`, configure it to expose only Assist/device-control tools. Expose one lamp to Assist for the first test. Use a non-admin account and a long-lived access token from its profile. Do not use an unrestricted administrative MCP endpoint.
