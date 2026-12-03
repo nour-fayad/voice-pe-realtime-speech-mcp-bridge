@@ -1,0 +1,26 @@
+name: voice-pe-s2s-bridge
+services:
+  bridge:
+    build: .
+    image: voice-pe-s2s-bridge:local
+    network_mode: host
+    user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
+    init: true
+    stop_signal: SIGINT
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"

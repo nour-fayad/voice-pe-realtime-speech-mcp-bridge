@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!bridge.py
+!config.py
+!realtime.py
+!test_bridge.py

@@ -1,0 +1,7 @@
+aioesphomeapi>=44,<50
+aiohttp>=3.12,<4
+soundfile>=0.13,<1
+httpx>=0.28,<1
+mcp>=1.25,<2
+python-dotenv>=1,<2
+audioop-lts>=0.2,<1; python_version >= '3.13'
